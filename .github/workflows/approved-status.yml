@@ -121,14 +121,13 @@ jobs:
           }
           # Ignore late delivery for a replaced attempt or superseded run.
           latest=$(gh api "$base/actions/workflows/$suite.yml/runs?head_sha=$sha&event=pull_request_review&per_page=100" \
-            --paginate --slurp | jq -r "[.[].workflow_runs[] | select(.display_title == \"Approved PR $pr at $sha\")][0].id")
+            --paginate --slurp | jq -r --arg sha "$sha" --arg title "Approved PR $pr at $sha" '[.[].workflow_runs[] | select((.display_title | test("^Approved PR [0-9]+ at " + $sha + "$")) and (any(.pull_requests[]?; .base.ref == "main" and .head.sha == $sha) or (((.pull_requests // []) | length == 0) and .display_title == $title)))] | max_by(.id).id')
           [[ "$RUN_ID" == "$latest" ]] || exit 0
           current=$(gh api "$base/actions/runs/$RUN_ID")
           [[ $(jq -r '[.run_attempt,.status] | @tsv' <<<"$run") == $(jq -r '[.run_attempt,.status] | @tsv' <<<"$current") ]] || exit 0
           trusted_approval() {
             gh api "$base/pulls/$pr/reviews?per_page=100" --paginate --slurp |
-              jq -e --arg sha "$sha" '[.[][] | select(.user.type == "User" and
-                (.author_association | IN("OWNER","MEMBER","COLLABORATOR")) and .commit_id == $sha and
+              jq -e --arg sha "$sha" '[.[][] | select(((.user.type == "User" and (.author_association | IN("OWNER","MEMBER","COLLABORATOR"))) or (.user.type == "Bot" and .user.id == 282752896)) and .commit_id == $sha and
                 (.state | IN("APPROVED","CHANGES_REQUESTED","DISMISSED")))] |
                 group_by(.user.id) | any(last.state == "APPROVED")' >/dev/null
           }
@@ -139,8 +138,11 @@ jobs:
             state=failure
             jobs=$(gh api "$base/actions/runs/$RUN_ID/jobs?per_page=100" --paginate --slurp)
             reviews=$(gh api "$base/pulls/$pr/reviews?per_page=100" --paginate --slurp)
+            # A trusted review must validate a head containing the current default branch.
+            base_sha=$(jq -er .base.sha <<<"$info")
             if [[ $(jq -r .conclusion <<<"$run") == success ]] && verify_definition &&
-              jq -e --arg sha "$sha" '[.[][] | select(.user.type == "User" and .commit_id == $sha and (.state == "APPROVED" or .state == "CHANGES_REQUESTED" or .state == "DISMISSED"))] | group_by(.user.id) | any(last.state == "APPROVED")' <<<"$reviews" >/dev/null &&
+              [[ $(gh api "$base/compare/$base_sha...$sha" --jq .merge_base_commit.sha) == "$base_sha" ]] &&
+              jq -e --arg sha "$sha" '[.[][] | select(((.user.type == "User" and (.author_association | IN("OWNER","MEMBER","COLLABORATOR"))) or (.user.type == "Bot" and .user.id == 282752896)) and .commit_id == $sha and (.state == "APPROVED" or .state == "CHANGES_REQUESTED" or .state == "DISMISSED"))] | group_by(.user.id) | any(last.state == "APPROVED")' <<<"$reviews" >/dev/null &&
               jq -e --argjson mandatory "$required" --arg check "Approved CI / $suite" '
                 [.[].jobs[]] | . as $jobs | ($mandatory - [$jobs[] | select(.conclusion == "success") | .name] | length == 0) and any(.name == $check and .conclusion == "success")
                 and any(.name != $check and .conclusion == "success")
@@ -150,9 +152,13 @@ jobs:
           fi
           # A rerun can start while the evidence is being collected.
           latest=$(gh api "$base/actions/workflows/$suite.yml/runs?head_sha=$sha&event=pull_request_review&per_page=100" \
-            --paginate --slurp | jq -r "[.[].workflow_runs[] | select(.display_title == \"Approved PR $pr at $sha\")][0].id")
+            --paginate --slurp | jq -r --arg sha "$sha" --arg title "Approved PR $pr at $sha" '[.[].workflow_runs[] | select((.display_title | test("^Approved PR [0-9]+ at " + $sha + "$")) and (any(.pull_requests[]?; .base.ref == "main" and .head.sha == $sha) or (((.pull_requests // []) | length == 0) and .display_title == $title)))] | max_by(.id).id')
           [[ "$RUN_ID" == "$latest" ]] || exit 0
           triggered_by=$(gh api "$base/actions/runs/$RUN_ID" --jq '[.run_attempt,.status,.conclusion] | @tsv')
           [[ "$triggered_by" == $(jq -r '[.run_attempt,.status,.conclusion] | @tsv' <<<"$run") ]] || exit 0
           trusted_approval || exit 0
+          if [[ "$state" == success ]]; then
+            live=$(gh api "$base/pulls/$pr")
+            [[ $(jq -r .base.sha <<<"$live") == "$base_sha" && $(jq -r .head.sha <<<"$live") == "$sha" ]] || state=failure
+          fi
           publish "$state"
